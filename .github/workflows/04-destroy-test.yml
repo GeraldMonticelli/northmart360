@@ -7,6 +7,11 @@ on:
         description: "Type DESTROY-TEST to destroy the TEST environment"
         required: true
         type: string
+      resume_after_bundle:
+        description: "Resume after the bundle destroy already succeeded"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -30,6 +35,7 @@ jobs:
           fi
 
   discover-test:
+    if: ${{ !inputs.resume_after_bundle }}
     needs: validate-confirmation
     uses: GeraldMonticelli/northmart360/.github/workflows/databricks-test-discovery.yml@main
     with:
@@ -38,6 +44,7 @@ jobs:
     secrets: inherit
 
   destroy-bundle:
+    if: ${{ !inputs.resume_after_bundle }}
     needs: discover-test
     uses: GeraldMonticelli/northmart360/.github/workflows/workload-test.yml@main
     with:
@@ -49,7 +56,22 @@ jobs:
     secrets: inherit
 
   destroy-infrastructure:
-    needs: destroy-bundle
+    needs:
+      - validate-confirmation
+      - discover-test
+      - destroy-bundle
+    if: >-
+      ${{
+        always() &&
+        needs.validate-confirmation.result == 'success' &&
+        (
+          inputs.resume_after_bundle ||
+          (
+            needs.discover-test.result == 'success' &&
+            needs.destroy-bundle.result == 'success'
+          )
+        )
+      }}
     runs-on: ubuntu-latest
     environment: platform-test
 
@@ -77,6 +99,448 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Discover existing TEST Databricks workspace
+        shell: bash
+        run: |
+          ERROR_FILE=$(mktemp)
+          trap 'rm -f "$ERROR_FILE"' EXIT
+          if ! HOST=$(az databricks workspace show \
+            --resource-group "${{ vars.TF_VAR_RESOURCE_GROUP_NAME }}" \
+            --name "${{ vars.TF_VAR_WORKSPACE_NAME }}" \
+            --query workspaceUrl \
+            --output tsv 2>"$ERROR_FILE"); then
+            if grep -Eq 'ResourceNotFound|ResourceGroupNotFound|was not found|could not be found' "$ERROR_FILE"; then
+              echo "TEST Databricks workspace is already absent; continuing with account-level recovery."
+              echo "DATABRICKS_WORKSPACE_ABSENT=true" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            cat "$ERROR_FILE" >&2
+            exit 1
+          fi
+
+          if [[ -z "$HOST" ]]; then
+            echo "TEST Databricks workspace is already absent; continuing with account-level recovery."
+            echo "DATABRICKS_WORKSPACE_ABSENT=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          if [[ "$HOST" != https://* ]]; then
+            HOST="https://$HOST"
+          fi
+
+          echo "DATABRICKS_HOST=$HOST" >> "$GITHUB_ENV"
+
+      - name: Remove runtime Unity Catalog objects from TEST
+        if: ${{ env.DATABRICKS_WORKSPACE_ABSENT != 'true' }}
+        shell: bash
+        run: |
+          TOKEN=$(az account get-access-token \
+            --resource 2ff814a6-3304-4ab8-85cb-cd0e6f879c1d \
+            --query accessToken \
+            --output tsv)
+          test -n "$TOKEN" || {
+            echo "ERROR: Could not obtain a Databricks access token from Azure OIDC."
+            exit 1
+          }
+          echo "::add-mask::$TOKEN"
+
+          API="$DATABRICKS_HOST/api/2.1/unity-catalog"
+          AUTH_HEADER="Authorization: Bearer $TOKEN"
+          CATALOG="northmart_test"
+          CLEANUP_TMP_DIR=$(mktemp -d)
+          API_BODY_FILE="$CLEANUP_TMP_DIR/response.json"
+          trap 'rm -rf "$CLEANUP_TMP_DIR"' EXIT
+
+          # These names come from the databricks_schema resources in terraform/databricks.tf.
+          TERRAFORM_MANAGED_SCHEMAS=(bronze silver ml gold reference sandbox)
+
+          api_request() {
+            local method="$1"
+            local endpoint="$2"
+            local allow_missing="$3"
+            shift 3
+
+            local -a curl_args=(
+              --silent
+              --show-error
+              --header "$AUTH_HEADER"
+            )
+            if [[ "$method" == "GET" ]]; then
+              curl_args+=(--get)
+            else
+              curl_args+=(--request "$method")
+            fi
+            curl_args+=("$@")
+            curl_args+=("$API$endpoint")
+
+            API_STATUS=$(curl "${curl_args[@]}" --output "$API_BODY_FILE" --write-out '%{http_code}')
+
+            if [[ "$API_STATUS" == 2?? ]]; then
+              return 0
+            fi
+            if [[ "$allow_missing" == "true" && "$API_STATUS" == "404" ]]; then
+              return 0
+            fi
+
+            echo "Databricks request endpoint: $API$endpoint" >&2
+            echo "Databricks HTTP status: $API_STATUS" >&2
+            echo "Databricks response body:" >&2
+            cat "$API_BODY_FILE" >&2
+            return 1
+          }
+
+          list_uc_objects() {
+            local endpoint="$1"
+            local response_key="$2"
+            local output_file="$3"
+            shift 3
+
+            local page_token=""
+            local next_page_token
+            : > "$output_file"
+            while true; do
+              local -a query_args=("$@" --data-urlencode "max_results=0")
+              if [[ -n "$page_token" ]]; then
+                query_args+=(--data-urlencode "page_token=$page_token")
+              fi
+              api_request GET "$endpoint" false "${query_args[@]}"
+              jq -c --arg key "$response_key" '.[$key][]?' "$API_BODY_FILE" >> "$output_file"
+              next_page_token=$(jq -r '.next_page_token // empty' "$API_BODY_FILE")
+              if [[ -z "$next_page_token" ]]; then
+                break
+              fi
+              page_token="$next_page_token"
+            done
+          }
+
+          is_terraform_managed_schema() {
+            local candidate="$1"
+            local managed_schema
+            for managed_schema in "${TERRAFORM_MANAGED_SCHEMAS[@]}"; do
+              if [[ "$candidate" == "$managed_schema" ]]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          is_system_schema() {
+            [[ "$1" == "information_schema" ]]
+          }
+
+          cleanup_collection() {
+            local schema_name="$1"
+            local endpoint="$2"
+            local response_key="$3"
+            local default_type="$4"
+            local type_field="$5"
+
+            local objects_file="$CLEANUP_TMP_DIR/objects.jsonl"
+            list_uc_objects "$endpoint" "$response_key" "$objects_file" \
+              --data-urlencode "catalog_name=$CATALOG" \
+              --data-urlencode "schema_name=$schema_name" \
+              --data-urlencode "include_browse=true"
+
+            while IFS= read -r object; do
+              local object_name
+              local object_type
+              local full_name
+              local encoded_name
+              [[ -n "$object" ]] || continue
+              object_name=$(jq -r '.name // empty' <<< "$object")
+              object_type=$(jq -r --arg key "$type_field" \
+                --arg fallback "$default_type" '.[$key] // $fallback' <<< "$object")
+              if [[ -z "$object_name" ]]; then
+                echo "ERROR: Databricks returned a $default_type without a name."
+                return 1
+              fi
+
+              full_name="$CATALOG.$schema_name.$object_name"
+              encoded_name=$(jq -rn --arg name "$full_name" '$name | @uri')
+              echo "Discovered Unity Catalog $object_type: $full_name"
+              api_request DELETE "$endpoint/$encoded_name" true
+              if [[ "$API_STATUS" == "404" ]]; then
+                echo "Already absent Unity Catalog $object_type: $full_name"
+              else
+                echo "Deleted Unity Catalog $object_type: $full_name"
+              fi
+            done < "$objects_file"
+          }
+
+          CURRENT_USER=$(curl --fail --silent --show-error \
+            --header "$AUTH_HEADER" \
+            "$DATABRICKS_HOST/api/2.0/preview/scim/v2/Me")
+          APPLICATION_ID=$(jq -r '.applicationId // empty' <<< "$CURRENT_USER")
+          DISPLAY_NAME=$(jq -r '.displayName // empty' <<< "$CURRENT_USER")
+          USER_NAME=$(jq -r '.userName // empty' <<< "$CURRENT_USER")
+          USER_ID=$(jq -r '.id // empty' <<< "$CURRENT_USER")
+
+          if [[ -z "$APPLICATION_ID" && -z "$DISPLAY_NAME" && -z "$USER_NAME" && -z "$USER_ID" ]]; then
+            echo "ERROR: Databricks did not identify the platform-test OIDC principal."
+            exit 1
+          fi
+
+          echo "Authenticated Databricks principal: ${DISPLAY_NAME:-$USER_NAME}"
+
+          api_request GET "/catalogs/$CATALOG" true
+          if [[ "$API_STATUS" == "404" ]]; then
+            echo "Unity Catalog $CATALOG is already absent; skipping cleanup."
+            exit 0
+          fi
+
+          INITIAL_SCHEMAS_FILE="$CLEANUP_TMP_DIR/initial-schemas.jsonl"
+          list_uc_objects "/schemas" "schemas" "$INITIAL_SCHEMAS_FILE" \
+            --data-urlencode "catalog_name=$CATALOG" \
+            --data-urlencode "include_browse=true"
+
+          while IFS= read -r schema; do
+            schema_name=$(jq -r '.name // empty' <<< "$schema")
+            [[ -n "$schema_name" ]] || {
+              echo "ERROR: Databricks returned a schema without a name."
+              exit 1
+            }
+            echo "Discovered Unity Catalog SCHEMA: $CATALOG.$schema_name"
+
+            if is_system_schema "$schema_name"; then
+              echo "Ignoring system Unity Catalog SCHEMA and its contents: $CATALOG.$schema_name"
+              continue
+            fi
+
+            cleanup_collection "$schema_name" "/tables" "tables" "TABLE" "table_type"
+            cleanup_collection "$schema_name" "/volumes" "volumes" "VOLUME" ""
+            cleanup_collection "$schema_name" "/functions" "functions" "FUNCTION" ""
+            cleanup_collection "$schema_name" "/models" "registered_models" "MODEL" ""
+
+            if ! is_terraform_managed_schema "$schema_name"; then
+              encoded_schema=$(jq -rn --arg name "$CATALOG.$schema_name" '$name | @uri')
+              echo "Deleting runtime-created Unity Catalog SCHEMA: $CATALOG.$schema_name"
+              api_request DELETE "/schemas/$encoded_schema" true
+              if [[ "$API_STATUS" == "404" ]]; then
+                echo "Already absent Unity Catalog SCHEMA: $CATALOG.$schema_name"
+              else
+                echo "Deleted runtime-created Unity Catalog SCHEMA: $CATALOG.$schema_name"
+              fi
+            fi
+          done < "$INITIAL_SCHEMAS_FILE"
+
+          echo "Unity Catalog objects remaining before Terraform apply:"
+          api_request GET "/catalogs/$CATALOG" false
+          echo "REMAINING CATALOG: $CATALOG (Terraform-managed)"
+
+          REMAINING_SCHEMAS_FILE="$CLEANUP_TMP_DIR/remaining-schemas.jsonl"
+          list_uc_objects "/schemas" "schemas" "$REMAINING_SCHEMAS_FILE" \
+            --data-urlencode "catalog_name=$CATALOG" \
+            --data-urlencode "include_browse=true"
+          remaining_runtime_objects=0
+
+          while IFS= read -r schema; do
+            schema_name=$(jq -r '.name // empty' <<< "$schema")
+            full_schema_name="$CATALOG.$schema_name"
+            if is_system_schema "$schema_name"; then
+              echo "REMAINING SYSTEM SCHEMA: $full_schema_name (excluded from cleanup verification)"
+              continue
+            fi
+
+            if is_terraform_managed_schema "$schema_name"; then
+              echo "REMAINING SCHEMA: $full_schema_name (Terraform-managed)"
+            else
+              echo "REMAINING SCHEMA: $full_schema_name (unexpected runtime schema)"
+              remaining_runtime_objects=$((remaining_runtime_objects + 1))
+            fi
+
+            for collection in \
+              "tables tables TABLE table_type" \
+              "volumes volumes VOLUME -" \
+              "functions functions FUNCTION -" \
+              "models registered_models MODEL -"; do
+              read -r route response_key default_type type_field <<< "$collection"
+              remaining_objects_file="$CLEANUP_TMP_DIR/remaining-$route.jsonl"
+              if [[ "$type_field" == "-" ]]; then
+                type_field=""
+              fi
+              list_uc_objects "/$route" "$response_key" "$remaining_objects_file" \
+                --data-urlencode "catalog_name=$CATALOG" \
+                --data-urlencode "schema_name=$schema_name" \
+                --data-urlencode "include_browse=true"
+              while IFS= read -r object; do
+                [[ -n "$object" ]] || continue
+                object_name=$(jq -r '.name // empty' <<< "$object")
+                object_type=$(jq -r --arg key "$type_field" \
+                  --arg fallback "$default_type" \
+                  'if $key == "" then $fallback else (.[$key] // $fallback) end' \
+                  <<< "$object")
+                echo "REMAINING Unity Catalog $object_type: $CATALOG.$schema_name.$object_name"
+                remaining_runtime_objects=$((remaining_runtime_objects + 1))
+              done < "$remaining_objects_file"
+            done
+          done < "$REMAINING_SCHEMAS_FILE"
+
+          if [[ "$remaining_runtime_objects" -ne 0 ]]; then
+            echo "ERROR: $remaining_runtime_objects non-Terraform Unity Catalog object(s) remain."
+            exit 1
+          fi
+
+          for managed_schema in "${TERRAFORM_MANAGED_SCHEMAS[@]}"; do
+            if ! jq -s -e --arg name "$managed_schema" \
+              'any(.[]; .name == $name)' "$REMAINING_SCHEMAS_FILE" >/dev/null; then
+              echo "Managed schema is absent and will not be recreated: $CATALOG.$managed_schema"
+            fi
+          done
+
+      - name: Force-delete TEST external location
+        if: ${{ env.DATABRICKS_WORKSPACE_ABSENT != 'true' }}
+        shell: bash
+        run: |
+          TOKEN=$(az account get-access-token \
+            --resource 2ff814a6-3304-4ab8-85cb-cd0e6f879c1d \
+            --query accessToken \
+            --output tsv)
+          test -n "$TOKEN" || {
+            echo "ERROR: Could not obtain a Databricks access token from Azure OIDC."
+            exit 1
+          }
+          echo "::add-mask::$TOKEN"
+
+          ENDPOINT="$DATABRICKS_HOST/api/2.1/unity-catalog/external-locations/el_northmart_test?force=true"
+          RESPONSE_FILE=$(mktemp)
+          trap 'rm -f "$RESPONSE_FILE"' EXIT
+          HTTP_STATUS=$(curl --silent --show-error \
+            --request DELETE \
+            --header "Authorization: Bearer $TOKEN" \
+            --output "$RESPONSE_FILE" \
+            --write-out '%{http_code}' \
+            "$ENDPOINT")
+
+          if [[ "$HTTP_STATUS" == 2?? ]]; then
+            echo "Force-deleted TEST external location: el_northmart_test"
+          elif [[ "$HTTP_STATUS" == "404" ]]; then
+            echo "TEST external location el_northmart_test is already absent."
+          else
+            echo "Databricks request endpoint: $ENDPOINT" >&2
+            echo "Databricks HTTP status: $HTTP_STATUS" >&2
+            echo "Databricks response body:" >&2
+            cat "$RESPONSE_FILE" >&2
+            exit 1
+          fi
+
+      - name: Detach stale TEST workspace from NCC
+        shell: bash
+        run: |
+          TOKEN=$(az account get-access-token \
+            --resource 2ff814a6-3304-4ab8-85cb-cd0e6f879c1d \
+            --query accessToken \
+            --output tsv)
+          test -n "$TOKEN" || {
+            echo "ERROR: Could not obtain a Databricks account API token from Azure OIDC."
+            exit 1
+          }
+          echo "::add-mask::$TOKEN"
+
+          ACCOUNT_API="https://accounts.azuredatabricks.net/api/2.0/accounts/72b31e8d-b148-4abf-bce7-a803d20310c5"
+          NCC_ID="59d55d36-6b31-4438-8801-1f46c9493da8"
+          STALE_WORKSPACE_ID="7405615106754180"
+          EXPECTED_NCC_NAME="ncc-northmart-test"
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          request() {
+            local method="$1"
+            local endpoint="$2"
+            local body_file="$3"
+            shift 3
+            HTTP_STATUS=$(curl --silent --show-error \
+              --request "$method" \
+              --header "Authorization: Bearer $TOKEN" \
+              --header "Content-Type: application/json" \
+              "$@" \
+              --output "$body_file" \
+              --write-out '%{http_code}' \
+              "$ACCOUNT_API$endpoint")
+            if [[ "$HTTP_STATUS" != 2?? ]]; then
+              echo "Databricks account API endpoint: $ACCOUNT_API$endpoint" >&2
+              echo "Databricks HTTP status: $HTTP_STATUS" >&2
+              echo "Databricks response body:" >&2
+              cat "$body_file" >&2
+              return 1
+            fi
+          }
+
+          request GET "/network-connectivity-configs/$NCC_ID" "$TMP_DIR/ncc.json"
+          NCC_NAME=$(jq -r '.name // empty' "$TMP_DIR/ncc.json")
+          if [[ "$NCC_NAME" != "$EXPECTED_NCC_NAME" ]]; then
+            echo "ERROR: NCC $NCC_ID has unexpected name '$NCC_NAME'; refusing to detach or delete it." >&2
+            exit 1
+          fi
+          echo "Verified TEST NCC: $NCC_NAME ($NCC_ID)"
+
+          request GET "/workspaces" "$TMP_DIR/workspaces.json"
+          jq -e 'type == "array"' "$TMP_DIR/workspaces.json" >/dev/null || {
+            echo "ERROR: Databricks account API returned an unexpected workspace-list shape." >&2
+            cat "$TMP_DIR/workspaces.json" >&2
+            exit 1
+          }
+
+          jq -c --arg ncc "$NCC_ID" \
+            '.[] | select((.network_connectivity_config_id // "") == $ncc)' \
+            "$TMP_DIR/workspaces.json" > "$TMP_DIR/attached-workspaces.jsonl"
+          echo "Workspace attachments reported for TEST NCC:"
+          if [[ -s "$TMP_DIR/attached-workspaces.jsonl" ]]; then
+            while IFS= read -r workspace; do
+              jq -r '"ATTACHED WORKSPACE: id=\(.workspace_id) name=\(.workspace_name // .name // "unknown")"' \
+                <<< "$workspace"
+            done < "$TMP_DIR/attached-workspaces.jsonl"
+          else
+            echo "No active workspace attachments are listed."
+          fi
+
+          jq -c --arg id "$STALE_WORKSPACE_ID" \
+            'select((.workspace_id | tostring) == $id)' \
+            "$TMP_DIR/attached-workspaces.jsonl" > "$TMP_DIR/stale-attachment.jsonl"
+          if [[ -s "$TMP_DIR/stale-attachment.jsonl" ]]; then
+            echo "Stale TEST workspace $STALE_WORKSPACE_ID is listed as attached; attempting to clear its NCC assignment."
+            UPDATE_ENDPOINT="/workspaces/$STALE_WORKSPACE_ID?update_mask=network_connectivity_config_id"
+            UPDATE_BODY='{"network_connectivity_config_id":""}'
+            UPDATE_STATUS=$(curl --silent --show-error \
+              --request PATCH \
+              --header "Authorization: Bearer $TOKEN" \
+              --header "Content-Type: application/json" \
+              --data "$UPDATE_BODY" \
+              --output "$TMP_DIR/detach.json" \
+              --write-out '%{http_code}' \
+              "$ACCOUNT_API$UPDATE_ENDPOINT")
+            if [[ "$UPDATE_STATUS" == 2?? ]]; then
+              echo "Detached stale TEST workspace $STALE_WORKSPACE_ID from NCC $NCC_ID."
+            else
+              echo "Databricks account API endpoint: $ACCOUNT_API$UPDATE_ENDPOINT" >&2
+              echo "Databricks HTTP status: $UPDATE_STATUS" >&2
+              echo "Databricks response body:" >&2
+              cat "$TMP_DIR/detach.json" >&2
+              exit 1
+            fi
+          else
+            echo "Stale TEST workspace $STALE_WORKSPACE_ID is not an active workspace attachment; no workspace update is needed."
+          fi
+
+          request GET "/workspaces" "$TMP_DIR/workspaces-after.json"
+          jq -c --arg ncc "$NCC_ID" \
+            '.[] | select((.network_connectivity_config_id // "") == $ncc)' \
+            "$TMP_DIR/workspaces-after.json" > "$TMP_DIR/remaining-attachments.jsonl"
+          echo "Workspace attachments remaining on TEST NCC:"
+          if [[ -s "$TMP_DIR/remaining-attachments.jsonl" ]]; then
+            while IFS= read -r workspace; do
+              jq -r '"ATTACHED WORKSPACE: id=\(.workspace_id) name=\(.workspace_name // .name // "unknown")"' \
+                <<< "$workspace"
+            done < "$TMP_DIR/remaining-attachments.jsonl"
+          else
+            echo "None."
+          fi
+
+          if [[ -s "$TMP_DIR/remaining-attachments.jsonl" ]]; then
+            echo "ERROR: NCC $NCC_ID still has workspace attachments after detaching TEST workspace $STALE_WORKSPACE_ID. All remaining attachments are preserved; stopping before Terraform can delete the NCC." >&2
+            exit 1
+          fi
+          echo "TEST NCC has no remaining active workspace attachments."
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
